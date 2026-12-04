@@ -42,6 +42,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </Link>
             <Link href="/" style={{ color: '#cbd5e1', textDecoration: 'none', fontSize: 15 }}>Tìm kiếm</Link>
             <Link href="/to" style={{ color: '#cbd5e1', textDecoration: 'none', fontSize: 15 }}>Danh sách TO</Link>
+            <Link href="/backlog" style={{ color: '#cbd5e1', textDecoration: 'none', fontSize: 15 }}>Đối Soát TO</Link>
             <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 16 }}>
               {email && <span style={{ color: '#94a3b8', fontSize: 14 }}>{email}</span>}
               <button

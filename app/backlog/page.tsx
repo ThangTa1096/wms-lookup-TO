@@ -1,8 +1,17 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useMemo } from 'react';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
+
+type Row = {
+  tracking: string;
+  to_code: string;
+  operator: string | null;
+  closed_at: string | null;
+  group_code: string;
+  state: 'READY' | 'BREAK' | 'FINISHED';
+};
 
 type TOItem = {
   to_code: string;
@@ -16,145 +25,155 @@ type TOItem = {
   state: 'READY' | 'BREAK' | 'FINISHED';
 };
 
-export default function BacklogPage() {
-  const [items, setItems] = useState<TOItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState<'ALL' | 'BREAK' | 'READY' | 'FINISHED'>('BREAK');
-  const [syncing, setSyncing] = useState(false);
-  const [lastSync, setLastSync] = useState<string | null>(null);
-  // Hàm mới: Lấy TOÀN BỘ done_orders, vượt qua giới hạn 1000 dòng
-async function fetchAllDoneTrackings() {
+// Hàm lấy toàn bộ done_orders, vượt giới hạn 1000 dòng
+async function fetchAllDone() {
   const PAGE_SIZE = 1000;
-  let allRows: { tracking: string }[] = [];
+  let allRows: { tracking: string; operator: string | null }[] = [];
   let from = 0;
-
   while (true) {
     const { data, error } = await supabase
       .from('done_orders')
-      .select('tracking')
-      .order('tracking', { ascending: true }) // BẮT BUỘC: để phân trang ổn định
-      .range(from, from + PAGE_SIZE - 1);     // Lấy từ dòng 'from' đến 'from + 999'
-
+      .select('tracking, operator')
+      .order('tracking', { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
     if (error) throw error;
-
-    // Nếu không có dữ liệu trả về, hoặc đã lấy hết, thì dừng vòng lặp
     if (!data || data.length === 0) break;
-
     allRows = allRows.concat(data);
-
-    // Nếu trang này trả về ít hơn PAGE_SIZE, nghĩa là đây là trang cuối cùng
     if (data.length < PAGE_SIZE) break;
-
-    // Chuyển sang trang tiếp theo
     from += PAGE_SIZE;
   }
-
   return allRows;
 }
 
+export default function BacklogPage() {
+  const [items, setItems] = useState<TOItem[]>([]);
+  const [rows, setRows] = useState<Row[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState<'ALL' | 'BREAK' | 'READY' | 'FINISHED'>('BREAK');
+  const [dateFilter, setDateFilter] = useState<string>(''); // 'YYYY-MM-DD' theo giờ local
+  const [syncing, setSyncing] = useState(false);
+  const [lastSync, setLastSync] = useState<string | null>(null);
+
   async function load() {
-  setLoading(true);
-  try {
-    // 1. Lấy tất cả đơn đã làm (done_orders) — đây là điểm khởi đầu
-    // ĐOẠN MỚI - DÙNG HÀM PHÂN TRANG
-    const doneList = await fetchAllDoneTrackings();
-    const doneSet = new Set(doneList.map(d => d.tracking));
-    const doneTrackings = Array.from(doneSet);
+    setLoading(true);
+    try {
+      const doneList = await fetchAllDone();
+      const doneMap = new Map<string, string | null>();
+      for (const d of doneList) doneMap.set(d.tracking, d.operator);
+      const doneSet = new Set(doneMap.keys());
+      const doneTrackings = Array.from(doneSet);
 
-    // Thêm dòng log này để kiểm tra
-    console.log('[backlog] Tổng số đơn trong doneSet (sau khi phân trang):', doneSet.size);
-    
-    if (doneTrackings.length === 0) {
-      setItems([]);
-      setLoading(false);
-      return;
-    }
-
-    // 2. Từ các tracking đã làm → tìm chúng thuộc TO nào trong scan_logs
-    // Chia lô 500 để tránh URL quá dài (Supabase giới hạn độ dài query)
-    const toCodesSet = new Set<string>();
-    const trackingToTOs: Record<string, string[]> = {};
-
-    for (let i = 0; i < doneTrackings.length; i += 500) {
-      const batch = doneTrackings.slice(i, i + 500);
-      const { data: scans, error: scanErr } = await supabase
-        .from('scan_logs')
-        .select('tracking, to_code')
-        .in('tracking', batch)
-        .not('to_code', 'is', null);
-      if (scanErr) throw scanErr;
-
-      for (const s of scans || []) {
-        if (!s.to_code) continue;
-        toCodesSet.add(s.to_code);
-        if (!trackingToTOs[s.tracking]) trackingToTOs[s.tracking] = [];
-        trackingToTOs[s.tracking].push(s.to_code);
+      if (doneTrackings.length === 0) {
+        setItems([]);
+        setRows([]);
+        setLoading(false);
+        return;
       }
-    }
 
-    const toCodes = Array.from(toCodesSet);
-    if (toCodes.length === 0) {
-      setItems([]);
-      setLoading(false);
-      return;
-    }
-
-    // 3. Lấy thông tin các TO liên quan
-    const { data: tos, error: toErr } = await supabase
-      .from('transfer_orders')
-      .select('to_code, group_code, status, current_count, closed_at, created_at')
-      .in('to_code', toCodes)
-      .order('created_at', { ascending: false });
-    if (toErr) throw toErr;
-
-    // 4. Lấy TẤT CẢ tracking của các TO đó (không chỉ đơn đã làm)
-    //    để biết TO có bao nhiêu đơn, còn thiếu đơn nào
-    const allTrackingsByTO: Record<string, string[]> = {};
-    for (let i = 0; i < toCodes.length; i += 10) {
-      const batch = toCodes.slice(i, i + 10);
-      const { data: scans, error: scanErr } = await supabase
-        .from('scan_logs')
-        .select('tracking, to_code')
-        .in('to_code', batch);
-      if (scanErr) throw scanErr;
-
-      for (const s of scans || []) {
-        if (!s.to_code) continue;
-        if (!allTrackingsByTO[s.to_code]) allTrackingsByTO[s.to_code] = [];
-        allTrackingsByTO[s.to_code].push(s.tracking);
+      // Tìm TO từ scan_logs theo doneTrackings
+      const toCodesSet = new Set<string>();
+      for (let i = 0; i < doneTrackings.length; i += 500) {
+        const batch = doneTrackings.slice(i, i + 500);
+        const { data: scans, error: scanErr } = await supabase
+          .from('scan_logs')
+          .select('tracking, to_code')
+          .in('tracking', batch)
+          .not('to_code', 'is', null);
+        if (scanErr) throw scanErr;
+        for (const s of scans || []) {
+          if (s.to_code) toCodesSet.add(s.to_code);
+        }
       }
+
+      const toCodes = Array.from(toCodesSet);
+      if (toCodes.length === 0) {
+        setItems([]);
+        setRows([]);
+        setLoading(false);
+        return;
+      }
+
+      // Lấy thông tin TO
+      const { data: tos, error: toErr } = await supabase
+        .from('transfer_orders')
+        .select('to_code, group_code, status, current_count, closed_at, created_at')
+        .in('to_code', toCodes)
+        .order('closed_at', { ascending: false, nullsFirst: false });
+      if (toErr) throw toErr;
+
+      // Lấy tất cả tracking của các TO (batch 10 để không vượt 1000 dòng)
+      const allTrackingsByTO: Record<string, string[]> = {};
+      for (let i = 0; i < toCodes.length; i += 10) {
+        const batch = toCodes.slice(i, i + 10);
+        const { data: scans, error: scanErr } = await supabase
+          .from('scan_logs')
+          .select('tracking, to_code')
+          .in('to_code', batch);
+        if (scanErr) throw scanErr;
+        for (const s of scans || []) {
+          if (!s.to_code) continue;
+          if (!allTrackingsByTO[s.to_code]) allTrackingsByTO[s.to_code] = [];
+          allTrackingsByTO[s.to_code].push(s.tracking);
+        }
+      }
+
+      // Tính trạng thái từng TO
+      const result: TOItem[] = (tos || []).map(to => {
+        const allTrackings = Array.from(new Set(allTrackingsByTO[to.to_code] || []));
+        const done = allTrackings.filter(t => doneSet.has(t));
+        const missing = allTrackings.filter(t => !doneSet.has(t));
+        let state: 'READY' | 'BREAK' | 'FINISHED';
+        if (done.length === 0) state = 'READY';
+        else if (missing.length === 0) state = 'FINISHED';
+        else state = 'BREAK';
+        return {
+          to_code: to.to_code,
+          group_code: to.group_code,
+          status: to.status,
+          current_count: to.current_count,
+          closed_at: to.closed_at,
+          total: allTrackings.length,
+          done: done.length,
+          missing,
+          state,
+        };
+      });
+
+      // Build danh sách rows phẳng (mỗi dòng = 1 tracking trong 1 TO)
+      const flatRows: Row[] = [];
+      for (const to of result) {
+        const toInfo = tos?.find(t => t.to_code === to.to_code);
+        const allTrackings = Array.from(new Set(allTrackingsByTO[to.to_code] || []));
+        for (const tracking of allTrackings) {
+          flatRows.push({
+            tracking,
+            to_code: to.to_code,
+            operator: doneMap.get(tracking) || null,
+            closed_at: toInfo?.closed_at || null,
+            group_code: to.group_code,
+            state: to.state,
+          });
+        }
+      }
+      flatRows.sort((a, b) => {
+        if (a.closed_at && b.closed_at) {
+          return new Date(b.closed_at).getTime() - new Date(a.closed_at).getTime();
+        }
+        if (a.closed_at) return -1;
+        if (b.closed_at) return 1;
+        return a.to_code.localeCompare(b.to_code);
+      });
+
+      setItems(result);
+      setRows(flatRows);
+    } catch (e: any) {
+      console.error('[backlog load]', e);
+      alert('Lỗi tải dữ liệu: ' + (e?.message || e));
+    } finally {
+      setLoading(false);
     }
-
-    // 5. Tính trạng thái từng TO
-    const result: TOItem[] = (tos || []).map(to => {
-      const allTrackings = Array.from(new Set(allTrackingsByTO[to.to_code] || []));
-      const done = allTrackings.filter(t => doneSet.has(t));
-      const missing = allTrackings.filter(t => !doneSet.has(t));
-      let state: 'READY' | 'BREAK' | 'FINISHED';
-      if (done.length === 0) state = 'READY';
-      else if (missing.length === 0) state = 'FINISHED';
-      else state = 'BREAK';
-      return {
-        to_code: to.to_code,
-        group_code: to.group_code,
-        status: to.status,
-        current_count: to.current_count,
-        closed_at: to.closed_at,
-        total: allTrackings.length,
-        done: done.length,
-        missing,
-        state,
-      };
-    });
-
-    setItems(result);
-  } catch (e: any) {
-    console.error('[backlog load]', e);
-    alert('Lỗi tải dữ liệu: ' + (e?.message || e));
-  } finally {
-    setLoading(false);
   }
-}
+
   useEffect(() => { load(); }, []);
 
   async function handleSync() {
@@ -175,71 +194,153 @@ async function fetchAllDoneTrackings() {
     }
   }
 
-  const filtered = items.filter(i => filter === 'ALL' || i.state === filter);
-  const breakCount = items.filter(i => i.state === 'BREAK').length;
-  const readyCount = items.filter(i => i.state === 'READY').length;
-  const finishedCount = items.filter(i => i.state === 'FINISHED').length;
+  // Lọc rows theo ngày + trạng thái
+  const filteredRows = useMemo(() => {
+    return rows.filter(r => {
+      // Filter trạng thái
+      if (filter !== 'ALL' && r.state !== filter) return false;
+      // Filter ngày đóng TO
+      if (dateFilter) {
+        if (!r.closed_at) return false;
+        // So sánh theo ngày local (YYYY-MM-DD)
+        const closedLocal = new Date(r.closed_at);
+        const y = closedLocal.getFullYear();
+        const m = String(closedLocal.getMonth() + 1).padStart(2, '0');
+        const d = String(closedLocal.getDate()).padStart(2, '0');
+        const closedDateStr = `${y}-${m}-${d}`;
+        if (closedDateStr !== dateFilter) return false;
+      }
+      return true;
+    });
+  }, [rows, filter, dateFilter]);
+
+  // Đếm số lượng theo trạng thái (sau khi áp filter ngày)
+  const counts = useMemo(() => {
+    const base = rows.filter(r => {
+      if (!dateFilter) return true;
+      if (!r.closed_at) return false;
+      const c = new Date(r.closed_at);
+      const ds = `${c.getFullYear()}-${String(c.getMonth() + 1).padStart(2, '0')}-${String(c.getDate()).padStart(2, '0')}`;
+      return ds === dateFilter;
+    });
+    return {
+      ALL: base.length,
+      BREAK: base.filter(r => r.state === 'BREAK').length,
+      READY: base.filter(r => r.state === 'READY').length,
+      FINISHED: base.filter(r => r.state === 'FINISHED').length,
+    };
+  }, [rows, dateFilter]);
 
   return (
     <div>
       <h1 style={{ marginTop: 0 }}>Đối chiếu TO</h1>
 
-      <div style={{ display: 'flex', gap: 12, marginBottom: 20, flexWrap: 'wrap', alignItems: 'center' }}>
-        <button onClick={() => setFilter('BREAK')} style={{ padding: '8px 16px', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer', background: filter === 'BREAK' ? '#ea580c' : '#f1f5f9', color: filter === 'BREAK' ? '#fff' : '#333' }}>
-          Break ({breakCount})
-        </button>
-        <button onClick={() => setFilter('READY')} style={{ padding: '8px 16px', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer', background: filter === 'READY' ? '#2563eb' : '#f1f5f9', color: filter === 'READY' ? '#fff' : '#333' }}>
-          Ready ({readyCount})
-        </button>
-        <button onClick={() => setFilter('FINISHED')} style={{ padding: '8px 16px', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer', background: filter === 'FINISHED' ? '#16a34a' : '#f1f5f9', color: filter === 'FINISHED' ? '#fff' : '#333' }}>
-          Finished ({finishedCount})
-        </button>
-        <button onClick={() => setFilter('ALL')} style={{ padding: '8px 16px', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer', background: filter === 'ALL' ? '#475569' : '#f1f5f9', color: filter === 'ALL' ? '#fff' : '#333' }}>
-          Tất cả ({items.length})
-        </button>
-        <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' }}>
+      {/* Filter bar */}
+      <div style={{ display: 'flex', gap: 12, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
+        <div>
+          <label style={{ display: 'block', fontSize: 12, color: '#555', marginBottom: 4 }}>Ngày đóng TO</label>
+          <input
+            type="date"
+            value={dateFilter}
+            onChange={(e) => setDateFilter(e.target.value)}
+            style={{ padding: '8px 12px', fontSize: 14, border: '1px solid #ccc', borderRadius: 8 }}
+          />
+        </div>
+        <div style={{ alignSelf: 'flex-end' }}>
+          <button
+            onClick={() => setDateFilter('')}
+            style={{ padding: '9px 14px', fontSize: 13, fontWeight: 600, background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1', borderRadius: 8, cursor: 'pointer' }}
+          >
+            Xoá ngày
+          </button>
+        </div>
+        <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', alignSelf: 'flex-end' }}>
           {lastSync && <span style={{ fontSize: 13, color: '#666' }}>Sync cuối: {lastSync}</span>}
-          <button onClick={handleSync} disabled={syncing} style={{ padding: '8px 16px', fontWeight: 600, borderRadius: 8, border: 'none', cursor: syncing ? 'not-allowed' : 'pointer', background: syncing ? '#94a3b8' : '#7c3aed', color: '#fff' }}>
+          <button onClick={handleSync} disabled={syncing} style={{ padding: '9px 16px', fontWeight: 600, borderRadius: 8, border: 'none', cursor: syncing ? 'not-allowed' : 'pointer', background: syncing ? '#94a3b8' : '#7c3aed', color: '#fff', fontSize: 14 }}>
             {syncing ? 'Đang sync...' : '⟳ Sync AnalyzeRR'}
           </button>
-          <button onClick={load} disabled={loading} style={{ padding: '8px 16px', fontWeight: 600, borderRadius: 8, border: 'none', cursor: 'pointer', background: '#f1f5f9', color: '#333' }}>
+          <button onClick={load} disabled={loading} style={{ padding: '9px 16px', fontWeight: 600, borderRadius: 8, border: 'none', cursor: 'pointer', background: '#f1f5f9', color: '#333', fontSize: 14 }}>
             ↻ Tải lại
           </button>
         </div>
       </div>
 
+      {/* Status filter buttons */}
+      <div style={{ display: 'flex', gap: 8, marginBottom: 20, flexWrap: 'wrap' }}>
+        <button onClick={() => setFilter('BREAK')} style={{ padding: '8px 16px', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer', background: filter === 'BREAK' ? '#ea580c' : '#f1f5f9', color: filter === 'BREAK' ? '#fff' : '#333', fontSize: 14 }}>
+          Break ({counts.BREAK})
+        </button>
+        <button onClick={() => setFilter('READY')} style={{ padding: '8px 16px', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer', background: filter === 'READY' ? '#2563eb' : '#f1f5f9', color: filter === 'READY' ? '#fff' : '#333', fontSize: 14 }}>
+          Ready ({counts.READY})
+        </button>
+        <button onClick={() => setFilter('FINISHED')} style={{ padding: '8px 16px', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer', background: filter === 'FINISHED' ? '#16a34a' : '#f1f5f9', color: filter === 'FINISHED' ? '#fff' : '#333', fontSize: 14 }}>
+          Finished ({counts.FINISHED})
+        </button>
+        <button onClick={() => setFilter('ALL')} style={{ padding: '8px 16px', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer', background: filter === 'ALL' ? '#475569' : '#f1f5f9', color: filter === 'ALL' ? '#fff' : '#333', fontSize: 14 }}>
+          Tất cả ({counts.ALL})
+        </button>
+      </div>
+
+      {/* Table */}
       {loading ? <p>Đang tải...</p> : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          {filtered.length === 0 && <p style={{ color: '#666' }}>Không có TO nào.</p>}
-          {filtered.map(item => (
-            <div key={item.to_code} style={{ background: '#fff', borderRadius: 12, border: '1px solid #e2e8f0', padding: 16 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-                <Link href={`/to/${encodeURIComponent(item.to_code)}`} style={{ fontFamily: 'monospace', fontWeight: 800, fontSize: 16, color: '#2563eb', textDecoration: 'none' }}>
-                  {item.to_code}
-                </Link>
-                <span style={{ padding: '3px 10px', borderRadius: 6, fontSize: 12, fontWeight: 700, background: item.state === 'BREAK' ? '#fed7aa' : item.state === 'READY' ? '#dbeafe' : '#dcfce7', color: item.state === 'BREAK' ? '#9a3412' : item.state === 'READY' ? '#1e40af' : '#166534' }}>
-                  {item.state}
-                </span>
-                <span style={{ fontSize: 14, color: '#666' }}>Group {item.group_code}</span>
-                <span style={{ fontSize: 14, color: '#666' }}>{item.done}/{item.total} đơn đã làm</span>
-                {item.closed_at && <span style={{ fontSize: 13, color: '#94a3b8' }}>Đóng: {new Date(item.closed_at).toLocaleString('vi-VN')}</span>}
-              </div>
-              {item.state === 'BREAK' && item.missing.length > 0 && (
-                <div style={{ marginTop: 12, padding: 12, background: '#fef3c7', borderRadius: 8, borderLeft: '4px solid #f59e0b' }}>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: '#92400e', marginBottom: 6 }}>
-                    ⚠️ Còn {item.missing.length} đơn chưa làm:
-                  </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    {item.missing.map(t => (
-                      <span key={t} style={{ fontFamily: 'monospace', fontSize: 12, padding: '3px 8px', background: '#fff', borderRadius: 4, border: '1px solid #fbbf24' }}>{t}</span>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          ))}
+        <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e2e8f0', overflow: 'hidden' }}>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
+              <thead>
+                <tr style={{ background: '#f8fafc', textAlign: 'left' }}>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Tracking</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>TO</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Operator</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Đóng TO lúc</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Trạng thái</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredRows.length === 0 && (
+                  <tr>
+                    <td colSpan={5} style={{ padding: 32, textAlign: 'center', color: '#666' }}>
+                      Không có dữ liệu
+                    </td>
+                  </tr>
+                )}
+                {filteredRows.map((r, idx) => (
+                  <tr key={`${r.to_code}-${r.tracking}-${idx}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                    <td style={{ padding: 12, fontFamily: 'monospace', fontWeight: 700 }}>{r.tracking}</td>
+                    <td style={{ padding: 12 }}>
+                      <Link href={`/to/${encodeURIComponent(r.to_code)}`} style={{ color: '#2563eb', textDecoration: 'none', fontFamily: 'monospace', fontWeight: 600 }}>
+                        {r.to_code}
+                      </Link>
+                    </td>
+                    <td style={{ padding: 12, color: r.operator ? '#111' : '#94a3b8' }}>
+                      {r.operator || '—'}
+                    </td>
+                    <td style={{ padding: 12, color: '#475569' }}>
+                      {r.closed_at ? new Date(r.closed_at).toLocaleString('vi-VN') : '—'}
+                    </td>
+                    <td style={{ padding: 12 }}>
+                      <span style={{
+                        padding: '3px 10px',
+                        borderRadius: 6,
+                        fontSize: 12,
+                        fontWeight: 700,
+                        background: r.state === 'BREAK' ? '#fed7aa' : r.state === 'READY' ? '#dbeafe' : '#dcfce7',
+                        color: r.state === 'BREAK' ? '#9a3412' : r.state === 'READY' ? '#1e40af' : '#166534',
+                      }}>
+                        {r.state}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
+
+      <p style={{ color: '#666', fontSize: 13, marginTop: 12 }}>
+        Tổng: <b>{filteredRows.length}</b> đơn
+        {dateFilter && ` (ngày đóng: ${dateFilter})`}
+      </p>
     </div>
   );
 }

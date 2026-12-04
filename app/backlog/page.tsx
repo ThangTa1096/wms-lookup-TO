@@ -22,18 +22,47 @@ export default function BacklogPage() {
   const [filter, setFilter] = useState<'ALL' | 'BREAK' | 'READY' | 'FINISHED'>('BREAK');
   const [syncing, setSyncing] = useState(false);
   const [lastSync, setLastSync] = useState<string | null>(null);
+  // Hàm mới: Lấy TOÀN BỘ done_orders, vượt qua giới hạn 1000 dòng
+async function fetchAllDoneTrackings() {
+  const PAGE_SIZE = 1000;
+  let allRows: { tracking: string }[] = [];
+  let from = 0;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('done_orders')
+      .select('tracking')
+      .order('tracking', { ascending: true }) // BẮT BUỘC: để phân trang ổn định
+      .range(from, from + PAGE_SIZE - 1);     // Lấy từ dòng 'from' đến 'from + 999'
+
+    if (error) throw error;
+
+    // Nếu không có dữ liệu trả về, hoặc đã lấy hết, thì dừng vòng lặp
+    if (!data || data.length === 0) break;
+
+    allRows = allRows.concat(data);
+
+    // Nếu trang này trả về ít hơn PAGE_SIZE, nghĩa là đây là trang cuối cùng
+    if (data.length < PAGE_SIZE) break;
+
+    // Chuyển sang trang tiếp theo
+    from += PAGE_SIZE;
+  }
+
+  return allRows;
+}
 
   async function load() {
   setLoading(true);
   try {
     // 1. Lấy tất cả đơn đã làm (done_orders) — đây là điểm khởi đầu
-    const { data: doneList, error: doneErr } = await supabase
-      .from('done_orders')
-      .select('tracking');
-    if (doneErr) throw doneErr;
-
-    const doneSet = new Set((doneList || []).map(d => d.tracking));
+    // ĐOẠN MỚI - DÙNG HÀM PHÂN TRANG
+    const doneList = await fetchAllDoneTrackings();
+    const doneSet = new Set(doneList.map(d => d.tracking));
     const doneTrackings = Array.from(doneSet);
+
+    // Thêm dòng log này để kiểm tra
+    console.log('[backlog] Tổng số đơn trong doneSet (sau khi phân trang):', doneSet.size);
     
     if (doneTrackings.length === 0) {
       setItems([]);
@@ -81,8 +110,8 @@ export default function BacklogPage() {
     // 4. Lấy TẤT CẢ tracking của các TO đó (không chỉ đơn đã làm)
     //    để biết TO có bao nhiêu đơn, còn thiếu đơn nào
     const allTrackingsByTO: Record<string, string[]> = {};
-    for (let i = 0; i < toCodes.length; i += 200) {
-      const batch = toCodes.slice(i, i + 200);
+    for (let i = 0; i < toCodes.length; i += 10) {
+      const batch = toCodes.slice(i, i + 10);
       const { data: scans, error: scanErr } = await supabase
         .from('scan_logs')
         .select('tracking, to_code')

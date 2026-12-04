@@ -34,9 +34,7 @@ export default function BacklogPage() {
 
     const doneSet = new Set((doneList || []).map(d => d.tracking));
     const doneTrackings = Array.from(doneSet);
-    console.log('[backlog] doneTrackings:', doneTrackings.length);
-    console.log('[backlog] Có SPXVN06892442865C trong doneSet?', doneSet.has('SPXVN06892442865C'));
-
+    
     if (doneTrackings.length === 0) {
       setItems([]);
       setLoading(false);

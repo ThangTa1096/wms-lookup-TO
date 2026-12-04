@@ -24,68 +24,108 @@ export default function BacklogPage() {
   const [lastSync, setLastSync] = useState<string | null>(null);
 
   async function load() {
-    setLoading(true);
-    try {
-      // 1. Lấy tất cả TO (30 ngày gần nhất)
-      const since = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
-      const { data: tos, error: toErr } = await supabase
-        .from('transfer_orders')
-        .select('to_code, group_code, status, current_count, closed_at')
-        .gte('created_at', since)
-        .order('created_at', { ascending: false });
-      if (toErr) throw toErr;
+  setLoading(true);
+  try {
+    // 1. Lấy tất cả đơn đã làm (done_orders) — đây là điểm khởi đầu
+    const { data: doneList, error: doneErr } = await supabase
+      .from('done_orders')
+      .select('tracking');
+    if (doneErr) throw doneErr;
 
-      // 2. Lấy tất cả scan_logs của các TO đó
-      const toCodes = tos.map(t => t.to_code);
-      if (!toCodes.length) { setItems([]); setLoading(false); return; }
+    const doneSet = new Set((doneList || []).map(d => d.tracking));
+    const doneTrackings = Array.from(doneSet);
 
+    if (doneTrackings.length === 0) {
+      setItems([]);
+      setLoading(false);
+      return;
+    }
+
+    // 2. Từ các tracking đã làm → tìm chúng thuộc TO nào trong scan_logs
+    // Chia lô 500 để tránh URL quá dài (Supabase giới hạn độ dài query)
+    const toCodesSet = new Set<string>();
+    const trackingToTOs: Record<string, string[]> = {};
+
+    for (let i = 0; i < doneTrackings.length; i += 500) {
+      const batch = doneTrackings.slice(i, i + 500);
       const { data: scans, error: scanErr } = await supabase
         .from('scan_logs')
         .select('tracking, to_code')
-        .in('to_code', toCodes);
+        .in('tracking', batch)
+        .not('to_code', 'is', null);
       if (scanErr) throw scanErr;
 
-      // 3. Lấy tất cả done_orders
-      const { data: doneList, error: doneErr } = await supabase
-        .from('done_orders')
-        .select('tracking');
-      if (doneErr) throw doneErr;
-      const doneSet = new Set(doneList.map(d => d.tracking));
-
-      // 4. Tính trạng thái từng TO
-      const scansByTO: Record<string, string[]> = {};
-      for (const s of scans) {
+      for (const s of scans || []) {
         if (!s.to_code) continue;
-        if (!scansByTO[s.to_code]) scansByTO[s.to_code] = [];
-        scansByTO[s.to_code].push(s.tracking);
+        toCodesSet.add(s.to_code);
+        if (!trackingToTOs[s.tracking]) trackingToTOs[s.tracking] = [];
+        trackingToTOs[s.tracking].push(s.to_code);
       }
-
-      const result: TOItem[] = tos.map(to => {
-        const trackings = scansByTO[to.to_code] || [];
-        const unique = Array.from(new Set(trackings));
-        const done = unique.filter(t => doneSet.has(t));
-        const missing = unique.filter(t => !doneSet.has(t));
-        let state: 'READY' | 'BREAK' | 'FINISHED';
-        if (done.length === 0) state = 'READY';
-        else if (missing.length === 0) state = 'FINISHED';
-        else state = 'BREAK';
-        return {
-          ...to,
-          total: unique.length,
-          done: done.length,
-          missing,
-          state,
-        };
-      });
-
-      setItems(result);
-    } catch (e: any) {
-      console.error(e);
-    } finally {
-      setLoading(false);
     }
-  }
 
+    const toCodes = Array.from(toCodesSet);
+    if (toCodes.length === 0) {
+      setItems([]);
+      setLoading(false);
+      return;
+    }
+
+    // 3. Lấy thông tin các TO liên quan
+    const { data: tos, error: toErr } = await supabase
+      .from('transfer_orders')
+      .select('to_code, group_code, status, current_count, closed_at, created_at')
+      .in('to_code', toCodes)
+      .order('created_at', { ascending: false });
+    if (toErr) throw toErr;
+
+    // 4. Lấy TẤT CẢ tracking của các TO đó (không chỉ đơn đã làm)
+    //    để biết TO có bao nhiêu đơn, còn thiếu đơn nào
+    const allTrackingsByTO: Record<string, string[]> = {};
+    for (let i = 0; i < toCodes.length; i += 200) {
+      const batch = toCodes.slice(i, i + 200);
+      const { data: scans, error: scanErr } = await supabase
+        .from('scan_logs')
+        .select('tracking, to_code')
+        .in('to_code', batch);
+      if (scanErr) throw scanErr;
+
+      for (const s of scans || []) {
+        if (!s.to_code) continue;
+        if (!allTrackingsByTO[s.to_code]) allTrackingsByTO[s.to_code] = [];
+        allTrackingsByTO[s.to_code].push(s.tracking);
+      }
+    }
+
+    // 5. Tính trạng thái từng TO
+    const result: TOItem[] = (tos || []).map(to => {
+      const allTrackings = Array.from(new Set(allTrackingsByTO[to.to_code] || []));
+      const done = allTrackings.filter(t => doneSet.has(t));
+      const missing = allTrackings.filter(t => !doneSet.has(t));
+      let state: 'READY' | 'BREAK' | 'FINISHED';
+      if (done.length === 0) state = 'READY';
+      else if (missing.length === 0) state = 'FINISHED';
+      else state = 'BREAK';
+      return {
+        to_code: to.to_code,
+        group_code: to.group_code,
+        status: to.status,
+        current_count: to.current_count,
+        closed_at: to.closed_at,
+        total: allTrackings.length,
+        done: done.length,
+        missing,
+        state,
+      };
+    });
+
+    setItems(result);
+  } catch (e: any) {
+    console.error('[backlog load]', e);
+    alert('Lỗi tải dữ liệu: ' + (e?.message || e));
+  } finally {
+    setLoading(false);
+  }
+}
   useEffect(() => { load(); }, []);
 
   async function handleSync() {

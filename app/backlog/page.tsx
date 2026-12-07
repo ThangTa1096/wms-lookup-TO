@@ -4,6 +4,12 @@ import { useEffect, useState, useMemo } from 'react';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
 
+type MissingItem = {
+  tracking: string;
+  scanned_at: string | null;
+  wms_status: string | null;
+};
+
 type TOItem = {
   to_code: string;
   group_code: string;
@@ -11,8 +17,8 @@ type TOItem = {
   closed_at: string | null;
   total: number;
   done: number;
-  missing: { tracking: string; scanned_at: string | null; wms_status: string | null }[];
-  operators: string[]; // danh sách operator liên quan
+  missing: MissingItem[];
+  operators: string[];
   state: 'READY' | 'BREAK' | 'FINISHED';
 };
 
@@ -40,6 +46,7 @@ export default function BacklogPage() {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<'ALL' | 'BREAK' | 'READY' | 'FINISHED'>('BREAK');
   const [dateFilter, setDateFilter] = useState<string>('');
+  const [viewMode, setViewMode] = useState<'TO' | 'TRACKING'>('TO');
   const [syncing, setSyncing] = useState(false);
   const [lastSync, setLastSync] = useState<string | null>(null);
   const [expandedTO, setExpandedTO] = useState<string | null>(null);
@@ -59,7 +66,7 @@ export default function BacklogPage() {
         return;
       }
 
-      // Tìm TO từ scan_logs
+      // Tìm TO từ scan_logs theo doneTrackings
       const toCodesSet = new Set<string>();
       for (let i = 0; i < doneTrackings.length; i += 500) {
         const batch = doneTrackings.slice(i, i + 500);
@@ -89,8 +96,7 @@ export default function BacklogPage() {
         .order('closed_at', { ascending: false, nullsFirst: false });
       if (toErr) throw toErr;
 
-      // Lấy TẤT CẢ scan_logs của các TO (kèm scanned_at + wms_status)
-      // Batch nhỏ để không vượt 1000 dòng (10 TO × tối đa 100 đơn = 1000)
+      // Lấy TẤT CẢ scan_logs của các TO (batch 10 để không vượt 1000 dòng)
       const trackingsByTO: Record<string, { tracking: string; scanned_at: string | null; wms_status: string | null }[]> = {};
       for (let i = 0; i < toCodes.length; i += 10) {
         const batch = toCodes.slice(i, i + 10);
@@ -115,7 +121,7 @@ export default function BacklogPage() {
       const result: TOItem[] = (tos || []).map(to => {
         const allScans = trackingsByTO[to.to_code] || [];
         // Dedupe theo tracking (giữ lần scan đầu tiên)
-        const uniqueMap = new Map<string, { tracking: string; scanned_at: string | null; wms_status: string | null }>();
+        const uniqueMap = new Map<string, MissingItem>();
         for (const s of allScans) {
           if (!uniqueMap.has(s.tracking)) uniqueMap.set(s.tracking, s);
         }
@@ -184,7 +190,7 @@ export default function BacklogPage() {
     }
   }
 
-  // Filter theo ngày + trạng thái
+  // Filter theo ngày + trạng thái (áp cho TO)
   const filteredItems = useMemo(() => {
     return items.filter(it => {
       if (filter !== 'ALL' && it.state !== filter) return false;
@@ -198,6 +204,7 @@ export default function BacklogPage() {
     });
   }, [items, filter, dateFilter]);
 
+  // Đếm số lượng theo trạng thái (sau filter ngày)
   const counts = useMemo(() => {
     const base = items.filter(it => {
       if (!dateFilter) return true;
@@ -213,6 +220,68 @@ export default function BacklogPage() {
       FINISHED: base.filter(i => i.state === 'FINISHED').length,
     };
   }, [items, dateFilter]);
+
+  // Danh sách tracking backlog phẳng (dùng cho tab TRACKING + export)
+  const backlogTrackingRows = useMemo(() => {
+    const rows: {
+      tracking: string;
+      to_code: string;
+      group_code: string;
+      scanned_at: string | null;
+      wms_status: string | null;
+      closed_at: string | null;
+    }[] = [];
+    for (const it of filteredItems) {
+      for (const m of it.missing) {
+        rows.push({
+          tracking: m.tracking,
+          to_code: it.to_code,
+          group_code: it.group_code,
+          scanned_at: m.scanned_at,
+          wms_status: m.wms_status,
+          closed_at: it.closed_at,
+        });
+      }
+    }
+    rows.sort((a, b) => {
+      if (a.closed_at && b.closed_at) return new Date(b.closed_at).getTime() - new Date(a.closed_at).getTime();
+      if (a.closed_at) return -1;
+      if (b.closed_at) return 1;
+      return a.to_code.localeCompare(b.to_code);
+    });
+    return rows;
+  }, [filteredItems]);
+
+  function exportBacklogCSV() {
+    if (backlogTrackingRows.length === 0) {
+      alert('Không có đơn backlog để export');
+      return;
+    }
+
+    const headers = ['STT', 'Tracking', 'TO', 'Group', 'Scan lúc', 'Trạng thái WMS', 'Đóng TO lúc'];
+    const dataRows = backlogTrackingRows.map((r, i) => [
+      i + 1,
+      r.tracking,
+      r.to_code,
+      r.group_code,
+      r.scanned_at ? new Date(r.scanned_at).toLocaleString('vi-VN') : '',
+      r.wms_status || '',
+      r.closed_at ? new Date(r.closed_at).toLocaleString('vi-VN') : '',
+    ]);
+
+    const csv = [headers, ...dataRows]
+      .map(row => row.map(c => `"${String(c).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const dateSuffix = dateFilter || new Date().toISOString().slice(0, 10);
+    a.download = `backlog-${dateSuffix}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
   return (
     <div>
@@ -248,6 +317,47 @@ export default function BacklogPage() {
         </div>
       </div>
 
+      {/* View mode tabs + Export */}
+      <div style={{ display: 'flex', gap: 12, marginBottom: 16, alignItems: 'center', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', background: '#f1f5f9', borderRadius: 10, padding: 4 }}>
+          <button
+            onClick={() => setViewMode('TO')}
+            style={{
+              padding: '8px 16px', fontSize: 14, fontWeight: 700, border: 'none', borderRadius: 8, cursor: 'pointer',
+              background: viewMode === 'TO' ? '#fff' : 'transparent',
+              color: viewMode === 'TO' ? '#1e293b' : '#64748b',
+              boxShadow: viewMode === 'TO' ? '0 1px 4px rgba(0,0,0,.1)' : 'none',
+            }}
+          >
+            Theo TO ({filteredItems.length})
+          </button>
+          <button
+            onClick={() => setViewMode('TRACKING')}
+            style={{
+              padding: '8px 16px', fontSize: 14, fontWeight: 700, border: 'none', borderRadius: 8, cursor: 'pointer',
+              background: viewMode === 'TRACKING' ? '#fff' : 'transparent',
+              color: viewMode === 'TRACKING' ? '#1e293b' : '#64748b',
+              boxShadow: viewMode === 'TRACKING' ? '0 1px 4px rgba(0,0,0,.1)' : 'none',
+            }}
+          >
+            Theo Tracking ({backlogTrackingRows.length})
+          </button>
+        </div>
+
+        <button
+          onClick={exportBacklogCSV}
+          disabled={backlogTrackingRows.length === 0}
+          style={{
+            padding: '9px 16px', fontWeight: 600, borderRadius: 8, border: 'none',
+            cursor: backlogTrackingRows.length > 0 ? 'pointer' : 'not-allowed',
+            background: backlogTrackingRows.length > 0 ? '#16a34a' : '#94a3b8',
+            color: '#fff', fontSize: 14,
+          }}
+        >
+          ⬇ Export CSV ({backlogTrackingRows.length})
+        </button>
+      </div>
+
       {/* Status filter buttons */}
       <div style={{ display: 'flex', gap: 8, marginBottom: 20, flexWrap: 'wrap' }}>
         <button onClick={() => setFilter('BREAK')} style={{ padding: '8px 16px', fontWeight: 700, borderRadius: 8, border: 'none', cursor: 'pointer', background: filter === 'BREAK' ? '#ea580c' : '#f1f5f9', color: filter === 'BREAK' ? '#fff' : '#333', fontSize: 14 }}>
@@ -265,7 +375,8 @@ export default function BacklogPage() {
       </div>
 
       {/* Table */}
-      {loading ? <p>Đang tải...</p> : (
+      {loading ? <p>Đang tải...</p> : viewMode === 'TO' ? (
+        /* ===== TAB THEO TO ===== */
         <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e2e8f0', overflow: 'hidden' }}>
           <div style={{ overflowX: 'auto' }}>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
@@ -282,16 +393,14 @@ export default function BacklogPage() {
               <tbody>
                 {filteredItems.length === 0 && (
                   <tr>
-                    <td colSpan={6} style={{ padding: 32, textAlign: 'center', color: '#666' }}>
-                      Không có TO nào
-                    </td>
+                    <td colSpan={6} style={{ padding: 32, textAlign: 'center', color: '#666' }}>Không có TO nào</td>
                   </tr>
                 )}
                 {filteredItems.map(it => {
                   const isExpanded = expandedTO === it.to_code;
                   return (
-                    <>
-                      <tr key={it.to_code} style={{ borderBottom: isExpanded ? 'none' : '1px solid #f1f5f9' }}>
+                    <Fragment key={it.to_code}>
+                      <tr style={{ borderBottom: isExpanded ? 'none' : '1px solid #f1f5f9' }}>
                         <td style={{ padding: 12 }}>
                           <Link href={`/to/${encodeURIComponent(it.to_code)}`} style={{ color: '#2563eb', textDecoration: 'none', fontFamily: 'monospace', fontWeight: 700 }}>
                             {it.to_code}
@@ -302,14 +411,7 @@ export default function BacklogPage() {
                           {it.missing.length === 0 ? (
                             <span style={{ color: '#16a34a', fontWeight: 700 }}>Đủ</span>
                           ) : (
-                            <button
-                              onClick={() => setExpandedTO(isExpanded ? null : it.to_code)}
-                              style={{
-                                background: 'none', border: 'none', cursor: 'pointer',
-                                color: '#dc2626', fontWeight: 800, fontSize: 14,
-                                textDecoration: 'underline', padding: 0,
-                              }}
-                            >
+                            <button onClick={() => setExpandedTO(isExpanded ? null : it.to_code)} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontWeight: 800, fontSize: 14, textDecoration: 'underline', padding: 0 }}>
                               Còn {it.missing.length} đơn chưa làm
                             </button>
                           )}
@@ -331,17 +433,14 @@ export default function BacklogPage() {
                         </td>
                         <td style={{ padding: 12 }}>
                           {it.missing.length > 0 && (
-                            <button
-                              onClick={() => setExpandedTO(isExpanded ? null : it.to_code)}
-                              style={{ padding: '5px 12px', fontSize: 12, fontWeight: 600, background: '#f1f5f9', color: '#333', border: '1px solid #cbd5e1', borderRadius: 6, cursor: 'pointer' }}
-                            >
+                            <button onClick={() => setExpandedTO(isExpanded ? null : it.to_code)} style={{ padding: '5px 12px', fontSize: 12, fontWeight: 600, background: '#f1f5f9', color: '#333', border: '1px solid #cbd5e1', borderRadius: 6, cursor: 'pointer' }}>
                               {isExpanded ? 'Thu gọn' : 'Chi tiết'}
                             </button>
                           )}
                         </td>
                       </tr>
                       {isExpanded && (
-                        <tr key={`${it.to_code}-detail`}>
+                        <tr>
                           <td colSpan={6} style={{ padding: '0 12px 12px 12px', borderBottom: '1px solid #f1f5f9' }}>
                             <div style={{ background: '#fef3c7', borderRadius: 8, padding: 12, borderLeft: '4px solid #f59e0b' }}>
                               <div style={{ fontSize: 13, fontWeight: 700, color: '#92400e', marginBottom: 8 }}>
@@ -361,9 +460,7 @@ export default function BacklogPage() {
                                     <tr key={m.tracking} style={{ background: '#fff', borderTop: '1px solid #fde68a' }}>
                                       <td style={{ padding: '6px 8px', color: '#78350f' }}>{i + 1}</td>
                                       <td style={{ padding: '6px 8px', fontFamily: 'monospace', fontWeight: 700 }}>{m.tracking}</td>
-                                      <td style={{ padding: '6px 8px', color: '#475569' }}>
-                                        {m.scanned_at ? new Date(m.scanned_at).toLocaleString('vi-VN') : '—'}
-                                      </td>
+                                      <td style={{ padding: '6px 8px', color: '#475569' }}>{m.scanned_at ? new Date(m.scanned_at).toLocaleString('vi-VN') : '—'}</td>
                                       <td style={{ padding: '6px 8px' }}>
                                         <span style={{
                                           padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 600,
@@ -381,9 +478,62 @@ export default function BacklogPage() {
                           </td>
                         </tr>
                       )}
-                    </>
+                    </Fragment>
                   );
                 })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        /* ===== TAB THEO TRACKING ===== */
+        <div style={{ background: '#fff', borderRadius: 12, border: '1px solid #e2e8f0', overflow: 'hidden' }}>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
+              <thead>
+                <tr style={{ background: '#f8fafc', textAlign: 'left' }}>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>#</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Tracking</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>TO</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Group</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Scan lúc</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Trạng thái WMS</th>
+                  <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Đóng TO lúc</th>
+                </tr>
+              </thead>
+              <tbody>
+                {backlogTrackingRows.length === 0 && (
+                  <tr>
+                    <td colSpan={7} style={{ padding: 32, textAlign: 'center', color: '#666' }}>Không có đơn backlog</td>
+                  </tr>
+                )}
+                {backlogTrackingRows.map((r, idx) => (
+                  <tr key={`${r.to_code}-${r.tracking}-${idx}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                    <td style={{ padding: 12, color: '#94a3b8' }}>{idx + 1}</td>
+                    <td style={{ padding: 12, fontFamily: 'monospace', fontWeight: 700 }}>{r.tracking}</td>
+                    <td style={{ padding: 12 }}>
+                      <Link href={`/to/${encodeURIComponent(r.to_code)}`} style={{ color: '#2563eb', textDecoration: 'none', fontFamily: 'monospace', fontWeight: 600 }}>
+                        {r.to_code}
+                      </Link>
+                    </td>
+                    <td style={{ padding: 12 }}>{r.group_code}</td>
+                    <td style={{ padding: 12, color: '#475569' }}>
+                      {r.scanned_at ? new Date(r.scanned_at).toLocaleString('vi-VN') : '—'}
+                    </td>
+                    <td style={{ padding: 12 }}>
+                      <span style={{
+                        padding: '2px 8px', borderRadius: 4, fontSize: 12, fontWeight: 600,
+                        background: r.wms_status === 'SUCCESS' ? '#dcfce7' : r.wms_status === 'ALREADY_ARRIVED' ? '#fef3c7' : '#fee2e2',
+                        color: r.wms_status === 'SUCCESS' ? '#166534' : r.wms_status === 'ALREADY_ARRIVED' ? '#92400e' : '#991b1b',
+                      }}>
+                        {r.wms_status || 'UNKNOWN'}
+                      </span>
+                    </td>
+                    <td style={{ padding: 12, color: '#475569' }}>
+                      {r.closed_at ? new Date(r.closed_at).toLocaleString('vi-VN') : '—'}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
@@ -391,8 +541,11 @@ export default function BacklogPage() {
       )}
 
       <p style={{ color: '#666', fontSize: 13, marginTop: 12 }}>
-        Tổng: <b>{filteredItems.length}</b> TO
-        {dateFilter && ` (ngày đóng: ${dateFilter})`}
+        {viewMode === 'TO' ? (
+          <>Tổng: <b>{filteredItems.length}</b> TO {dateFilter && `(ngày đóng: ${dateFilter})`}</>
+        ) : (
+          <>Tổng: <b>{backlogTrackingRows.length}</b> đơn backlog {dateFilter && `(ngày đóng: ${dateFilter})`}</>
+        )}
       </p>
     </div>
   );

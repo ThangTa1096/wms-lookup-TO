@@ -214,6 +214,7 @@ export default function BacklogPage() {
 
       const done = uniqueTrackings.filter(t => doneSet.has(t.tracking));
       const missing = uniqueTrackings.filter(t => !doneSet.has(t.tracking));
+      if (missing.length === 0) continue;
 
       const state: 'READY' | 'BREAK' = done.length === 0 ? 'READY' : 'BREAK';
 

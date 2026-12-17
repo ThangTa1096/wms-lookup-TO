@@ -3,6 +3,7 @@
 import { useEffect, useState, useMemo, Fragment } from 'react';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
+const CACHE_KEY = 'backlog_cache_v1';
 
 type MissingItem = {
   tracking: string;
@@ -77,189 +78,238 @@ export default function BacklogPage() {
   const [lastSyncHistory, setLastSyncHistory] = useState<string | null>(null);
   const [expandedTO, setExpandedTO] = useState<string | null>(null);
 
-  async function load() {
-    setLoading(true);
-    try {
-      // Lấy doneSet cho D0 và History (load song song)
-      const [doneListD0, doneListHistory] = await Promise.all([
-        fetchAllDone(),
-        fetchAllDoneHistory(),
-      ]);
-
-      const doneMapD0 = new Map<string, string | null>();
-      for (const d of doneListD0) doneMapD0.set(d.tracking, d.operator);
-      const doneSetD0 = new Set(doneMapD0.keys());
-
-      const doneMapHistory = new Map<string, string | null>();
-      for (const d of doneListHistory) doneMapHistory.set(d.tracking, d.operator);
-      const doneSetHistory = new Set(doneMapHistory.keys());
-
-      const allDoneTrackings = Array.from(new Set([...doneSetD0, ...doneSetHistory]));
-
-      if (allDoneTrackings.length === 0) {
-        setItemsD0([]);
-        setItemsHistory([]);
-        setLoading(false);
-        return;
-      }
-
-      // Tìm TO từ scan_logs
-      const toCodesSet = new Set<string>();
-      for (let i = 0; i < allDoneTrackings.length; i += 500) {
-        const batch = allDoneTrackings.slice(i, i + 500);
-        const { data: scans, error: scanErr } = await supabase
-          .from('scan_logs')
-          .select('tracking, to_code')
-          .in('tracking', batch)
-          .not('to_code', 'is', null);
-        if (scanErr) throw scanErr;
-        for (const s of scans || []) {
-          if (s.to_code) toCodesSet.add(s.to_code);
+  async function load(forceRefresh = false, overrides?: { lastSyncD0?: string; lastSyncHistory?: string }) {
+  setLoading(true);
+  try {
+    // Đọc cache nếu không force refresh
+    if (!forceRefresh) {
+      try {
+        const cached = sessionStorage.getItem(CACHE_KEY);
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          const age = Date.now() - (parsed.ts || 0);
+          if (age < 5 * 60 * 1000) { // cache < 5 phút
+            setItemsD0(parsed.itemsD0 || []);
+            setItemsHistory(parsed.itemsHistory || []);
+            if (parsed.lastSyncD0) setLastSyncD0(parsed.lastSyncD0);
+            if (parsed.lastSyncHistory) setLastSyncHistory(parsed.lastSyncHistory);
+            setLoading(false);
+            return;
+          }
         }
+      } catch (e) {
+        console.error('[cache read]', e);
       }
-
-      const toCodes = Array.from(toCodesSet);
-      if (toCodes.length === 0) {
-        setItemsD0([]);
-        setItemsHistory([]);
-        setLoading(false);
-        return;
-      }
-
-      // Lấy thông tin TO — CHỈ LẤY TO ĐÃ ĐÓNG (status CLOSED)
-      const { data: tos, error: toErr } = await supabase
-        .from('transfer_orders')
-        .select('to_code, group_code, status, closed_at')
-        .in('to_code', toCodes)
-        .eq('status', 'CLOSED')
-        .order('closed_at', { ascending: false, nullsFirst: false });
-      if (toErr) throw toErr;
-
-      // Lấy tất cả scan_logs của các TO
-      const trackingsByTO: Record<string, { tracking: string; scanned_at: string | null; wms_status: string | null }[]> = {};
-      for (let i = 0; i < toCodes.length; i += 10) {
-        const batch = toCodes.slice(i, i + 10);
-        const { data: scans, error: scanErr } = await supabase
-          .from('scan_logs')
-          .select('tracking, to_code, scanned_at, wms_status')
-          .in('to_code', batch)
-          .order('scanned_at', { ascending: true });
-        if (scanErr) throw scanErr;
-        for (const s of scans || []) {
-          if (!s.to_code) continue;
-          if (!trackingsByTO[s.to_code]) trackingsByTO[s.to_code] = [];
-          trackingsByTO[s.to_code].push({
-            tracking: s.tracking,
-            scanned_at: s.scanned_at,
-            wms_status: s.wms_status,
-          });
-        }
-      }
-
-      // Phân loại TO: hôm nay vs ngày cũ
-      const todayStr = localDateStr(new Date());
-      const resultD0: TOItem[] = [];
-      const resultHistory: TOItem[] = [];
-
-      for (const to of tos || []) {
-        const allScans = trackingsByTO[to.to_code] || [];
-        const uniqueMap = new Map<string, MissingItem>();
-        for (const s of allScans) {
-          if (!uniqueMap.has(s.tracking)) uniqueMap.set(s.tracking, s);
-        }
-        const uniqueTrackings = Array.from(uniqueMap.values());
-
-        // Chọn doneSet phù hợp
-        const isToday = to.closed_at && localDateStr(new Date(to.closed_at)) === todayStr;
-        const doneSet = isToday ? doneSetD0 : doneSetHistory;
-        const doneMap = isToday ? doneMapD0 : doneMapHistory;
-
-        const done = uniqueTrackings.filter(t => doneSet.has(t.tracking));
-        const missing = uniqueTrackings.filter(t => !doneSet.has(t.tracking));
-
-        // Chỉ BREAK hoặc READY
-        const state: 'READY' | 'BREAK' = done.length === 0 ? 'READY' : 'BREAK';
-
-        const opsSet = new Set<string>();
-        for (const d of done) {
-          const op = doneMap.get(d.tracking);
-          if (op) opsSet.add(op);
-        }
-
-        const item: TOItem = {
-          to_code: to.to_code,
-          group_code: to.group_code,
-          status: to.status,
-          closed_at: to.closed_at,
-          total: uniqueTrackings.length,
-          done: done.length,
-          missing,
-          operators: Array.from(opsSet),
-          state,
-        };
-
-        if (isToday) resultD0.push(item);
-        else resultHistory.push(item);
-      }
-
-      // Sort theo closed_at mới nhất
-      const sorter = (a: TOItem, b: TOItem) => {
-        if (a.closed_at && b.closed_at) return new Date(b.closed_at).getTime() - new Date(a.closed_at).getTime();
-        if (a.closed_at) return -1;
-        if (b.closed_at) return 1;
-        return a.to_code.localeCompare(b.to_code);
-      };
-      resultD0.sort(sorter);
-      resultHistory.sort(sorter);
-
-      setItemsD0(resultD0);
-      setItemsHistory(resultHistory);
-    } catch (e: any) {
-      console.error('[backlog load]', e);
-      alert('Lỗi tải dữ liệu: ' + (e?.message || e));
-    } finally {
-      setLoading(false);
     }
+
+    // Lấy doneSet cho D0 và History (load song song)
+    const [doneListD0, doneListHistory] = await Promise.all([
+      fetchAllDone(),
+      fetchAllDoneHistory(),
+    ]);
+
+    const doneMapD0 = new Map<string, string | null>();
+    for (const d of doneListD0) doneMapD0.set(d.tracking, d.operator);
+    const doneSetD0 = new Set(doneMapD0.keys());
+
+    const doneMapHistory = new Map<string, string | null>();
+    for (const d of doneListHistory) doneMapHistory.set(d.tracking, d.operator);
+    const doneSetHistory = new Set(doneMapHistory.keys());
+
+    const allDoneTrackings = Array.from(new Set([...doneSetD0, ...doneSetHistory]));
+
+    if (allDoneTrackings.length === 0) {
+      setItemsD0([]);
+      setItemsHistory([]);
+      // Lưu cache rỗng để không load lại
+      try {
+        sessionStorage.setItem(CACHE_KEY, JSON.stringify({
+          itemsD0: [], itemsHistory: [],
+          lastSyncD0: overrides?.lastSyncD0 ?? lastSyncD0,
+          lastSyncHistory: overrides?.lastSyncHistory ?? lastSyncHistory,
+          ts: Date.now(),
+        }));
+      } catch {}
+      setLoading(false);
+      return;
+    }
+
+    // Tìm TO từ scan_logs
+    const toCodesSet = new Set<string>();
+    for (let i = 0; i < allDoneTrackings.length; i += 500) {
+      const batch = allDoneTrackings.slice(i, i + 500);
+      const { data: scans, error: scanErr } = await supabase
+        .from('scan_logs')
+        .select('tracking, to_code')
+        .in('tracking', batch)
+        .not('to_code', 'is', null);
+      if (scanErr) throw scanErr;
+      for (const s of scans || []) {
+        if (s.to_code) toCodesSet.add(s.to_code);
+      }
+    }
+
+    const toCodes = Array.from(toCodesSet);
+    if (toCodes.length === 0) {
+      setItemsD0([]);
+      setItemsHistory([]);
+      try {
+        sessionStorage.setItem(CACHE_KEY, JSON.stringify({
+          itemsD0: [], itemsHistory: [],
+          lastSyncD0: overrides?.lastSyncD0 ?? lastSyncD0,
+          lastSyncHistory: overrides?.lastSyncHistory ?? lastSyncHistory,
+          ts: Date.now(),
+        }));
+      } catch {}
+      setLoading(false);
+      return;
+    }
+
+    // Lấy thông tin TO — CHỈ LẤY TO ĐÃ ĐÓNG (status CLOSED)
+    const { data: tos, error: toErr } = await supabase
+      .from('transfer_orders')
+      .select('to_code, group_code, status, closed_at')
+      .in('to_code', toCodes)
+      .eq('status', 'CLOSED')
+      .order('closed_at', { ascending: false, nullsFirst: false });
+    if (toErr) throw toErr;
+
+    // Lấy tất cả scan_logs của các TO
+    const trackingsByTO: Record<string, { tracking: string; scanned_at: string | null; wms_status: string | null }[]> = {};
+    for (let i = 0; i < toCodes.length; i += 10) {
+      const batch = toCodes.slice(i, i + 10);
+      const { data: scans, error: scanErr } = await supabase
+        .from('scan_logs')
+        .select('tracking, to_code, scanned_at, wms_status')
+        .in('to_code', batch)
+        .order('scanned_at', { ascending: true });
+      if (scanErr) throw scanErr;
+      for (const s of scans || []) {
+        if (!s.to_code) continue;
+        if (!trackingsByTO[s.to_code]) trackingsByTO[s.to_code] = [];
+        trackingsByTO[s.to_code].push({
+          tracking: s.tracking,
+          scanned_at: s.scanned_at,
+          wms_status: s.wms_status,
+        });
+      }
+    }
+
+    // Phân loại TO: hôm nay vs ngày cũ
+    const todayStr = localDateStr(new Date());
+    const resultD0: TOItem[] = [];
+    const resultHistory: TOItem[] = [];
+
+    for (const to of tos || []) {
+      const allScans = trackingsByTO[to.to_code] || [];
+      const uniqueMap = new Map<string, MissingItem>();
+      for (const s of allScans) {
+        if (!uniqueMap.has(s.tracking)) uniqueMap.set(s.tracking, s);
+      }
+      const uniqueTrackings = Array.from(uniqueMap.values());
+
+      const isToday = to.closed_at && localDateStr(new Date(to.closed_at)) === todayStr;
+      const doneSet = isToday ? doneSetD0 : doneSetHistory;
+      const doneMap = isToday ? doneMapD0 : doneMapHistory;
+
+      const done = uniqueTrackings.filter(t => doneSet.has(t.tracking));
+      const missing = uniqueTrackings.filter(t => !doneSet.has(t.tracking));
+
+      const state: 'READY' | 'BREAK' = done.length === 0 ? 'READY' : 'BREAK';
+
+      const opsSet = new Set<string>();
+      for (const d of done) {
+        const op = doneMap.get(d.tracking);
+        if (op) opsSet.add(op);
+      }
+
+      const item: TOItem = {
+        to_code: to.to_code,
+        group_code: to.group_code,
+        status: to.status,
+        closed_at: to.closed_at,
+        total: uniqueTrackings.length,
+        done: done.length,
+        missing,
+        operators: Array.from(opsSet),
+        state,
+      };
+
+      if (isToday) resultD0.push(item);
+      else resultHistory.push(item);
+    }
+
+    const sorter = (a: TOItem, b: TOItem) => {
+      if (a.closed_at && b.closed_at) return new Date(b.closed_at).getTime() - new Date(a.closed_at).getTime();
+      if (a.closed_at) return -1;
+      if (b.closed_at) return 1;
+      return a.to_code.localeCompare(b.to_code);
+    };
+    resultD0.sort(sorter);
+    resultHistory.sort(sorter);
+
+    setItemsD0(resultD0);
+    setItemsHistory(resultHistory);
+
+    // Lưu cache
+    try {
+      sessionStorage.setItem(CACHE_KEY, JSON.stringify({
+        itemsD0: resultD0,
+        itemsHistory: resultHistory,
+        lastSyncD0: overrides?.lastSyncD0 ?? lastSyncD0,
+        lastSyncHistory: overrides?.lastSyncHistory ?? lastSyncHistory,
+        ts: Date.now(),
+      }));
+    } catch (e) {
+      console.error('[cache write]', e);
+    }
+  } catch (e: any) {
+    console.error('[backlog load]', e);
+    alert('Lỗi tải dữ liệu: ' + (e?.message || e));
+  } finally {
+    setLoading(false);
   }
+}
 
   useEffect(() => { load(); }, []);
 
   async function handleSyncD0() {
-    setSyncingD0(true);
-    try {
-      const res = await fetch('/api/sync-done');
-      const data = await res.json();
-      if (data.ok) {
-        setLastSyncD0(`${data.count} đơn · ${new Date().toLocaleString('vi-VN')}`);
-        await load();
-      } else {
-        alert('Sync D0 lỗi: ' + data.error);
-      }
-    } catch (e: any) {
-      alert('Sync D0 lỗi: ' + e.message);
-    } finally {
-      setSyncingD0(false);
+  setSyncingD0(true);
+  try {
+    const res = await fetch('/api/sync-done');
+    const data = await res.json();
+    if (data.ok) {
+      const syncTime = `${data.count} đơn · ${new Date().toLocaleString('vi-VN')}`;
+      setLastSyncD0(syncTime);
+      await load(true, { lastSyncD0: syncTime });
+    } else {
+      alert('Sync D0 lỗi: ' + data.error);
     }
+  } catch (e: any) {
+    alert('Sync D0 lỗi: ' + e.message);
+  } finally {
+    setSyncingD0(false);
   }
+}
 
   async function handleSyncHistory() {
-    setSyncingHistory(true);
-    try {
-      const res = await fetch('/api/sync-done-history');
-      const data = await res.json();
-      if (data.ok) {
-        setLastSyncHistory(`${data.count} đơn (lịch sử: ${data.fromHistory}, D0: ${data.fromD0}) · ${new Date().toLocaleString('vi-VN')}`);
-        await load();
-      } else {
-        alert('Sync lịch sử lỗi: ' + data.error);
-      }
-    } catch (e: any) {
-      alert('Sync lịch sử lỗi: ' + e.message);
-    } finally {
-      setSyncingHistory(false);
+  setSyncingHistory(true);
+  try {
+    const res = await fetch('/api/sync-done-history');
+    const data = await res.json();
+    if (data.ok) {
+      const syncTime = `${data.count} đơn (lịch sử: ${data.fromHistory}, D0: ${data.fromD0}) · ${new Date().toLocaleString('vi-VN')}`;
+      setLastSyncHistory(syncTime);
+      await load(true, { lastSyncHistory: syncTime });
+    } else {
+      alert('Sync lịch sử lỗi: ' + data.error);
     }
+  } catch (e: any) {
+    alert('Sync lịch sử lỗi: ' + e.message);
+  } finally {
+    setSyncingHistory(false);
   }
-
+}
   // Nguồn dữ liệu theo tab
   const sourceItems = sourceTab === 'D0' ? itemsD0 : itemsHistory;
 
@@ -413,7 +463,7 @@ export default function BacklogPage() {
               {syncingHistory ? 'Đang sync...' : '⟳ Sync lịch sử + D0'}
             </button>
           )}
-          <button onClick={load} disabled={loading} style={{ padding: '9px 16px', fontWeight: 600, borderRadius: 8, border: 'none', cursor: 'pointer', background: '#f1f5f9', color: '#333', fontSize: 14 }}>
+          <button onClick={() => load(true)} disabled={loading} style={{ padding: '9px 16px', fontWeight: 600, borderRadius: 8, border: 'none', cursor: 'pointer', background: '#f1f5f9', color: '#333', fontSize: 14 }}>
             ↻ Tải lại
           </button>
         </div>

@@ -46,17 +46,12 @@ export async function GET() {
     for (const r of rows) seen.set(r.tracking, r);
     const uniqueRows = Array.from(seen.values());
 
-    const { error: delErr } = await supabaseAdmin
-      .from('done_orders')
-      .delete()
-      .neq('tracking', '___none___');
-    if (delErr) throw new Error('Xoá lỗi: ' + delErr.message);
-
-    for (let i = 0; i < uniqueRows.length; i += 500) {
-      const batch = uniqueRows.slice(i, i + 500);
-      const { error } = await supabaseAdmin.from('done_orders').insert(batch);
-      if (error) throw new Error('Insert lỗi: ' + error.message);
-    }
+    const { data: count, error: rpcErr } = await supabaseAdmin.rpc('replace_done_orders', {
+    p_rows: uniqueRows,
+    p_table: 'done_orders',
+    });
+    if (rpcErr) throw new Error('RPC lỗi: ' + rpcErr.message);
+    
 
     return NextResponse.json({
       ok: true,

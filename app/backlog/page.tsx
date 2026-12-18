@@ -123,19 +123,20 @@ for (let i = 0; i < pendingTrackings.length; i += 500) {
         return;
       }
 
-      // 3. Lấy thông tin TO (chỉ TO đã đóng)
-      const { data: tos, error: toErr } = await supabase
-        .from('transfer_orders')
-        .select('to_code, group_code, status, closed_at')
-        .in('to_code', toCodes)
-        .eq('status', 'CLOSED')
-        .order('closed_at', { ascending: false, nullsFirst: false });
-      if (toErr) throw toErr;
-
+      // 3. Lấy thông tin TO (chỉ TO đã đóng) — batch 50 TO để tránh .in() bị cắt
       const toMap = new Map<string, { group_code: string; closed_at: string | null }>();
-      for (const t of tos || []) {
-        toMap.set(t.to_code, { group_code: t.group_code, closed_at: t.closed_at });
-      }
+for (let i = 0; i < toCodes.length; i += 50) {
+  const batch = toCodes.slice(i, i + 50);
+  const { data: tos, error: toErr } = await supabase
+    .from('transfer_orders')
+    .select('to_code, group_code, status, closed_at')
+    .in('to_code', batch)
+    .eq('status', 'CLOSED');
+  if (toErr) throw toErr;
+  for (const t of tos || []) {
+    toMap.set(t.to_code, { group_code: t.group_code, closed_at: t.closed_at });
+  }
+}
 
       // 4. Build rows phẳng — chỉ giữ đơn thuộc TO đã đóng
       const result: BacklogRow[] = [];

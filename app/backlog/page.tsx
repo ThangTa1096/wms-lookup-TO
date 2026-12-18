@@ -70,28 +70,41 @@ export default function BacklogPage() {
       const pendingTrackings = Array.from(pendingMap.keys());
 
       // 2. Từ pending trackings → tìm TO trong scan_logs
-      const trackingInfo = new Map<string, { to_code: string; scanned_at: string | null }>();
-      for (let i = 0; i < pendingTrackings.length; i += 500) {
-        const batch = pendingTrackings.slice(i, i + 500);
-        const { data: scans, error: scanErr } = await supabase
-          .from('scan_logs')
-          .select('tracking, to_code, scanned_at')
-          .in('tracking', batch)
-          .not('to_code', 'is', null)
-          .order('scanned_at', { ascending: true });
-        if (scanErr) throw scanErr;
+      // 2. Từ pending trackings → tìm TO trong scan_logs (có phân trang)
+const trackingInfo = new Map<string, { to_code: string; scanned_at: string | null }>();
 
-        for (const s of scans || []) {
-          if (!s.to_code) continue;
-          // Giữ lần scan đầu tiên (đơn vào TO lần đầu)
-          if (!trackingInfo.has(s.tracking)) {
-            trackingInfo.set(s.tracking, {
-              to_code: s.to_code,
-              scanned_at: s.scanned_at,
-            });
-          }
-        }
+for (let i = 0; i < pendingTrackings.length; i += 500) {
+  const batch = pendingTrackings.slice(i, i + 500);
+  
+  // Phân trang để không bị giới hạn 1000 dòng
+  const PAGE_SIZE = 1000;
+  let from = 0;
+  while (true) {
+    const { data: scans, error: scanErr } = await supabase
+      .from('scan_logs')
+      .select('tracking, to_code, scanned_at')
+      .in('tracking', batch)
+      .not('to_code', 'is', null)
+      .order('tracking', { ascending: true })
+      .order('scanned_at', { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+    if (scanErr) throw scanErr;
+    if (!scans || scans.length === 0) break;
+
+    for (const s of scans) {
+      if (!s.to_code) continue;
+      if (!trackingInfo.has(s.tracking)) {
+        trackingInfo.set(s.tracking, {
+          to_code: s.to_code,
+          scanned_at: s.scanned_at,
+        });
       }
+    }
+
+    if (scans.length < PAGE_SIZE) break;
+    from += PAGE_SIZE;
+  }
+}
 
       const toCodesSet = new Set<string>();
       for (const info of trackingInfo.values()) toCodesSet.add(info.to_code);

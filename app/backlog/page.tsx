@@ -3,6 +3,19 @@
 import { useEffect, useState, useMemo, Fragment } from 'react';
 import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
+async function fetchAll<T>(
+  build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>
+): Promise<T[]> {
+  const out: T[] = [];
+  const size = 1000;
+  for (let from = 0; ; from += size) {
+    const { data, error } = await build(from, from + size - 1);
+    if (error) throw error;
+    out.push(...(data || []));
+    if (!data || data.length < size) break;
+  }
+  return out;
+}
 
 const CACHE_KEY = 'backlog_cache_v2';
 
@@ -56,23 +69,25 @@ export default function BacklogPage() {
         }
       }
 
-      // 1. Lấy pending_orders
-      const { data: pendingData, error: pendingErr } = await supabase
-        .from('pending_orders')
-        .select('tracking, status');
-      if (pendingErr) throw pendingErr;
+      // 1. Lấy pending_orders (phân trang, vượt giới hạn 1000 dòng)
+const pendingList = await fetchAll<{ tracking: string; status: string | null }>((f, t) =>
+  supabase
+    .from('pending_orders')
+    .select('tracking, status')
+    .order('tracking', { ascending: true })
+    .range(f, t)
+);
 
-      const pendingList = pendingData || [];
-      if (pendingList.length === 0) {
-        setRows([]);
-        try {
-          sessionStorage.setItem(CACHE_KEY, JSON.stringify({
-            rows: [], lastSync: overrides?.lastSync ?? lastSync, ts: Date.now(),
-          }));
-        } catch {}
-        setLoading(false);
-        return;
-      }
+if (pendingList.length === 0) {
+  setRows([]);
+  try {
+    sessionStorage.setItem(CACHE_KEY, JSON.stringify({
+      rows: [], lastSync: overrides?.lastSync ?? lastSync, ts: Date.now(),
+    }));
+  } catch {}
+  setLoading(false);
+  return;
+}
 
       const pendingMap = new Map<string, string | null>();
       for (const p of pendingList) pendingMap.set(p.tracking, p.status);

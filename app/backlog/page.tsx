@@ -33,6 +33,7 @@ export default function BacklogPage() {
   const [lastSync, setLastSync] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'TRACKING' | 'TO'>('TRACKING');
   const [expandedTO, setExpandedTO] = useState<string | null>(null);
+  const [totalMap, setTotalMap] = useState<Map<string, number>>(new Map());
 
   async function load(forceRefresh = false, overrides?: { lastSync?: string }) {
     setLoading(true);
@@ -135,6 +136,17 @@ export default function BacklogPage() {
           toMap.set(t.to_code, { group_code: t.group_code, closed_at: t.closed_at });
         }
       }
+      // 3.5. Lấy tổng số đơn unique mỗi TO
+      const totals = new Map<string, number>();
+      for (let i = 0; i < toCodes.length; i += 50) {
+      const batch = toCodes.slice(i, i + 50);
+      const { data, error } = await supabase.rpc('count_to_trackings', { p_to_codes: batch });
+      if (error) throw error;
+      for (const row of data || []) {
+      totals.set(row.to_code, row.total);
+    }
+  }
+setTotalMap(totals);
 
       // 4. Build rows phẳng
       const result: BacklogRow[] = [];
@@ -225,33 +237,27 @@ export default function BacklogPage() {
 
   // Group theo TO
   const toGroups: TOGroup[] = useMemo(() => {
-    const map = new Map<string, TOGroup>();
-    for (const r of filteredRows) {
-      if (!map.has(r.to_code)) {
-        map.set(r.to_code, {
-          to_code: r.to_code,
-          group_code: r.group_code,
-          closed_at: r.closed_at,
-          total: 0,
-          backlogCount: 0,
-          items: [],
-        });
-      }
-      const g = map.get(r.to_code)!;
-      g.backlogCount += 1;
-      g.items.push(r);
+  const map = new Map<string, TOGroup>();
+  for (const r of filteredRows) {
+    if (!map.has(r.to_code)) {
+      map.set(r.to_code, {
+        to_code: r.to_code,
+        group_code: r.group_code,
+        closed_at: r.closed_at,
+        total: totalMap.get(r.to_code) || 0,   // ← LẤY TỔNG THẬT
+        backlogCount: 0,
+        items: [],
+      });
     }
-    // Cần tổng số đơn của TO — sẽ lấy từ scan_logs? 
-    // Tạm thời: total = backlogCount (chỉ tính đơn backlog)
-    // Nếu muốn tổng đơn TO, cần query thêm. Tạm để total = backlogCount để hiển thị "N/N"
-    for (const g of map.values()) {
-      g.total = g.backlogCount; // TODO: nếu cần tổng đơn TO thật, cần query scan_logs
-    }
-    return Array.from(map.values()).sort((a, b) => {
-      if (a.closed_at && b.closed_at) return new Date(b.closed_at).getTime() - new Date(a.closed_at).getTime();
-      return a.to_code.localeCompare(b.to_code);
-    });
-  }, [filteredRows]);
+    const g = map.get(r.to_code)!;
+    g.backlogCount += 1;
+    g.items.push(r);
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    if (a.closed_at && b.closed_at) return new Date(b.closed_at).getTime() - new Date(a.closed_at).getTime();
+    return a.to_code.localeCompare(b.to_code);
+  });
+}, [filteredRows, totalMap]);
 
   const uniqueTOCount = toGroups.length;
 
@@ -458,16 +464,21 @@ export default function BacklogPage() {
                             <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>Group {g.group_code}</div>
                           </td>
                           <td style={{ padding: 12 }}>
-                            <button
-                              onClick={() => setExpandedTO(isExpanded ? null : g.to_code)}
-                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#dc2626', fontWeight: 800, fontSize: 14, textDecoration: 'underline', padding: 0 }}
-                            >
-                              {g.backlogCount} đơn tồn
-                            </button>
-                          </td>
-                          <td style={{ padding: 12, color: '#475569' }}>
-                            {g.closed_at ? new Date(g.closed_at).toLocaleString('vi-VN') : '—'}
-                          </td>
+  <button
+    onClick={() => setExpandedTO(isExpanded ? null : g.to_code)}
+    style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
+  >
+    <span style={{ fontSize: 16, fontWeight: 800, color: '#dc2626' }}>
+      {g.backlogCount}
+    </span>
+    <span style={{ fontSize: 16, fontWeight: 700, color: '#94a3b8' }}>
+      /{g.total}
+    </span>
+    <div style={{ fontSize: 11, color: '#64748b', marginTop: 2, textDecoration: 'underline' }}>
+      {g.backlogCount} tồn / {g.total} đơn
+    </div>
+  </button>
+</td>
                           <td style={{ padding: 12 }}>
                             <button
                               onClick={() => setExpandedTO(isExpanded ? null : g.to_code)}

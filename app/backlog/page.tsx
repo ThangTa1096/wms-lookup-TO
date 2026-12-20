@@ -472,37 +472,47 @@ setTotalMap(totals);
                     return (
                       <Fragment key={g.to_code}>
                         <tr style={{ borderBottom: isExpanded ? 'none' : '1px solid #f1f5f9' }}>
-                          <td style={{ padding: 12 }}>
-                            <Link href={`/to/${encodeURIComponent(g.to_code)}`} style={{ color: '#2563eb', textDecoration: 'none', fontFamily: 'monospace', fontWeight: 700 }}>
-                              {g.to_code}
-                            </Link>
-                            <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>Group {g.group_code}</div>
-                          </td>
-                          <td style={{ padding: 12 }}>
-  <button
-    onClick={() => setExpandedTO(isExpanded ? null : g.to_code)}
-    style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
-  >
-    <span style={{ fontSize: 16, fontWeight: 800, color: '#dc2626' }}>
-      {g.backlogCount}
-    </span>
-    <span style={{ fontSize: 16, fontWeight: 700, color: '#94a3b8' }}>
-      /{g.total}
-    </span>
-    <div style={{ fontSize: 11, color: '#64748b', marginTop: 2, textDecoration: 'underline' }}>
-      {g.backlogCount} tồn / {g.total} đơn
-    </div>
-  </button>
-</td>
-                          <td style={{ padding: 12 }}>
-                            <button
-                              onClick={() => setExpandedTO(isExpanded ? null : g.to_code)}
-                              style={{ padding: '5px 12px', fontSize: 12, fontWeight: 600, background: '#f1f5f9', color: '#333', border: '1px solid #cbd5e1', borderRadius: 6, cursor: 'pointer' }}
-                            >
-                              {isExpanded ? 'Thu gọn' : 'Chi tiết'}
-                            </button>
-                          </td>
-                        </tr>
+  {/* Cột 1: TO */}
+  <td style={{ padding: 12 }}>
+    <Link href={`/to/${encodeURIComponent(g.to_code)}`} style={{ color: '#2563eb', textDecoration: 'none', fontFamily: 'monospace', fontWeight: 700 }}>
+      {g.to_code}
+    </Link>
+    <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>Group {g.group_code}</div>
+  </td>
+
+  {/* Cột 2: Tồn đọng */}
+  <td style={{ padding: 12 }}>
+    <button
+      onClick={() => setExpandedTO(isExpanded ? null : g.to_code)}
+      style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0, textAlign: 'left' }}
+    >
+      <span style={{ fontSize: 16, fontWeight: 800, color: '#dc2626' }}>
+        {g.backlogCount}
+      </span>
+      <span style={{ fontSize: 16, fontWeight: 700, color: '#94a3b8' }}>
+        /{g.total || '—'}
+      </span>
+      <div style={{ fontSize: 11, color: '#64748b', marginTop: 2, textDecoration: 'underline' }}>
+        {g.backlogCount} tồn / {g.total || '—'} đơn
+      </div>
+    </button>
+  </td>
+
+  {/* Cột 3: TO đóng lúc  ← Ô BỊ THIẾU, đã thêm */}
+  <td style={{ padding: 12, color: '#475569' }}>
+    {g.closed_at ? new Date(g.closed_at).toLocaleString('vi-VN') : '—'}
+  </td>
+
+  {/* Cột 4: Chi tiết */}
+  <td style={{ padding: 12 }}>
+    <button
+      onClick={() => setExpandedTO(isExpanded ? null : g.to_code)}
+      style={{ padding: '5px 12px', fontSize: 12, fontWeight: 600, background: '#f1f5f9', color: '#333', border: '1px solid #cbd5e1', borderRadius: 6, cursor: 'pointer' }}
+    >
+      {isExpanded ? 'Thu gọn' : 'Chi tiết'}
+    </button>
+  </td>
+</tr>
                         {isExpanded && (
                           <tr>
                             <td colSpan={4} style={{ padding: '0 12px 12px 12px', borderBottom: '1px solid #f1f5f9' }}>

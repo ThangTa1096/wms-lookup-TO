@@ -286,6 +286,10 @@ setTotalMap(totals);
     const g = map.get(r.to_code)!;
     g.backlogCount += 1;
     g.items.push(r);
+  }
+    // Vòng lặp mới: tính Necessary theo số đơn tồn thật của cả TO
+  for (const g of map.values()) {
+    const all = backlogAll.get(g.to_code) ?? g.backlogCount;
     g.necessary = getNecessary(all, g.total);
   }
   return Array.from(map.values()).sort((a, b) => {

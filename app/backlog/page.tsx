@@ -268,6 +268,12 @@ setTotalMap(totals);
     });
   }, [rows, dateFilter, searchTerm]);
 
+  const backlogAll = useMemo(() => {
+  const m = new Map<string, number>();
+  for (const r of rows) m.set(r.to_code, (m.get(r.to_code) || 0) + 1);
+  return m;
+}, [rows]);
+
   // Group theo TO
   const toGroups: TOGroup[] = useMemo(() => {
   const map = new Map<string, TOGroup>();
@@ -302,7 +308,7 @@ setTotalMap(totals);
   if (b.closed_at) return 1;
   return a.to_code.localeCompare(b.to_code);
 });
-}, [filteredRows, totalMap]);
+}, [filteredRows, totalMap, backlogAll]);
 
   const uniqueTOCount = toGroups.length;
 

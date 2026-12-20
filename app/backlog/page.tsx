@@ -18,6 +18,23 @@ async function fetchAll<T>(
 }
 
 const CACHE_KEY = 'backlog_cache_v2';
+type Necessary = 'HIGH' | 'MEDIUM' | 'LOW' | 'NA';
+
+const NECESSARY_STYLE: Record<Necessary, { label: string; bg: string; color: string }> = {
+  HIGH:   { label: 'High',   bg: '#fee2e2', color: '#991b1b' },
+  MEDIUM: { label: 'Medium', bg: '#ffedd5', color: '#9a3412' },
+  LOW:    { label: 'Low',    bg: '#dcfce7', color: '#166534' },
+  NA:     { label: '—',      bg: '#f1f5f9', color: '#64748b' },
+};
+
+function getNecessary(left: number, total: number): Necessary {
+  if (left <= 3) return 'HIGH';          // sót tuyệt đối ≤ 3
+  if (total <= 0) return 'NA';           // chưa biết tổng đơn thì không tính được tỷ lệ
+  const pct = (left / total) * 100;
+  if (pct < 20) return 'HIGH';
+  if (pct <= 70) return 'MEDIUM';
+  return 'LOW';
+}
 
 type BacklogRow = {
   tracking: string;
@@ -35,6 +52,7 @@ type TOGroup = {
   total: number;
   backlogCount: number;
   items: BacklogRow[];
+  necessary: Necessary;
 };
 
 export default function BacklogPage() {
@@ -262,16 +280,24 @@ setTotalMap(totals);
         total: totalMap.get(r.to_code) || 0,   // ← LẤY TỔNG THẬT
         backlogCount: 0,
         items: [],
+        necessary: 'NA',
       });
     }
     const g = map.get(r.to_code)!;
     g.backlogCount += 1;
     g.items.push(r);
+    g.necessary = getNecessary(all, g.total);
   }
   return Array.from(map.values()).sort((a, b) => {
-    if (a.closed_at && b.closed_at) return new Date(b.closed_at).getTime() - new Date(a.closed_at).getTime();
+  if (a.closed_at && b.closed_at) {
+    const diff = new Date(a.closed_at).getTime() - new Date(b.closed_at).getTime();
+    if (diff !== 0) return diff;
     return a.to_code.localeCompare(b.to_code);
-  });
+  }
+  if (a.closed_at) return -1;
+  if (b.closed_at) return 1;
+  return a.to_code.localeCompare(b.to_code);
+});
 }, [filteredRows, totalMap]);
 
   const uniqueTOCount = toGroups.length;
@@ -455,6 +481,7 @@ setTotalMap(totals);
                   <tr style={{ background: '#f8fafc', textAlign: 'left' }}>
                     <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>TO</th>
                     <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Tồn đọng</th>
+                    <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Necessary</th>
                     <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>TO đóng lúc</th>
                     <th style={{ padding: 12, borderBottom: '2px solid #e2e8f0', fontWeight: 700, color: '#475569' }}>Chi tiết</th>
                   </tr>
@@ -462,13 +489,14 @@ setTotalMap(totals);
                 <tbody>
                   {toGroups.length === 0 && (
                     <tr>
-                      <td colSpan={4} style={{ padding: 32, textAlign: 'center', color: '#666' }}>
+                      <td colSpan={5} style={{ padding: 32, textAlign: 'center', color: '#666' }}>
                         {rows.length === 0 ? 'Chưa có dữ liệu — bấm Sync Pending' : 'Không có TO nào khớp filter'}
                       </td>
                     </tr>
                   )}
                   {toGroups.map(g => {
                     const isExpanded = expandedTO === g.to_code;
+                    const nec = NECESSARY_STYLE[g.necessary];
                     return (
                       <Fragment key={g.to_code}>
                         <tr style={{ borderBottom: isExpanded ? 'none' : '1px solid #f1f5f9' }}>
@@ -497,6 +525,12 @@ setTotalMap(totals);
       </div>
     </button>
   </td>
+  {/* Cột Necessary */}
+<td style={{ padding: 12 }}>
+  <span style={{ padding: '3px 10px', borderRadius: 6, fontSize: 12, fontWeight: 700, background: nec.bg, color: nec.color }}>
+    {nec.label}
+  </span>
+</td>
 
   {/* Cột 3: TO đóng lúc  ← Ô BỊ THIẾU, đã thêm */}
   <td style={{ padding: 12, color: '#475569' }}>
@@ -515,7 +549,7 @@ setTotalMap(totals);
 </tr>
                         {isExpanded && (
                           <tr>
-                            <td colSpan={4} style={{ padding: '0 12px 12px 12px', borderBottom: '1px solid #f1f5f9' }}>
+                            <td colSpan={5} style={{ padding: '0 12px 12px 12px', borderBottom: '1px solid #f1f5f9' }}>
                               <div style={{ background: '#fef3c7', borderRadius: 8, padding: 12, borderLeft: '4px solid #f59e0b' }}>
                                 <div style={{ fontSize: 13, fontWeight: 700, color: '#92400e', marginBottom: 8 }}>
                                   ⚠️ {g.backlogCount} đơn tồn đọng:
